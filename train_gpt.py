@@ -69,6 +69,10 @@ class Hyperparameters:
     tie_embeddings = bool(int(os.environ.get("TIE_EMBEDDINGS", "1")))
     rope_base = float(os.environ.get("ROPE_BASE", 10000.0))
     logit_softcap = float(os.environ.get("LOGIT_SOFTCAP", 30.0))
+    mid_repeat_mode = os.environ.get("MID_REPEAT_MODE", "none")
+    mid_repeat_start = int(os.environ.get("MID_REPEAT_START", 0))
+    mid_repeat_end = int(os.environ.get("MID_REPEAT_END", 0))
+    mid_repeat_passes = int(os.environ.get("MID_REPEAT_PASSES", 1))
 
     # Optimizer hyperparameters.
     embed_lr = float(os.environ.get("EMBED_LR", 0.6))
@@ -659,6 +663,10 @@ class GPT(nn.Module):
         logit_softcap: float,
         rope_base: float,
         qk_gain_init: float,
+        mid_repeat_mode: str,
+        mid_repeat_start: int,
+        mid_repeat_end: int,
+        mid_repeat_passes: int,
     ):
         super().__init__()
         if logit_softcap <= 0.0:
@@ -666,11 +674,30 @@ class GPT(nn.Module):
         self.tie_embeddings = tie_embeddings
         self.tied_embed_init_std = tied_embed_init_std
         self.logit_softcap = logit_softcap
+        self.num_layers = num_layers
         self.tok_emb = nn.Embedding(vocab_size, model_dim)
         self.num_encoder_layers = num_layers // 2
         self.num_decoder_layers = num_layers - self.num_encoder_layers
         self.num_skip_weights = min(self.num_encoder_layers, self.num_decoder_layers)
         self.skip_weights = nn.Parameter(torch.ones(self.num_skip_weights, model_dim, dtype=torch.float32))
+        self.mid_repeat_mode = mid_repeat_mode
+        self.mid_repeat_start = mid_repeat_start
+        self.mid_repeat_end = mid_repeat_end
+        self.mid_repeat_passes = mid_repeat_passes
+        valid_repeat_modes = {"none", "layer", "slice"}
+        if self.mid_repeat_mode not in valid_repeat_modes:
+            raise ValueError(f"mid_repeat_mode must be one of {sorted(valid_repeat_modes)}, got {self.mid_repeat_mode!r}")
+        if self.mid_repeat_passes < 1:
+            raise ValueError(f"mid_repeat_passes must be >= 1, got {self.mid_repeat_passes}")
+        if self.mid_repeat_mode == "none":
+            self.mid_repeat_start = 0
+            self.mid_repeat_end = 0
+            self.mid_repeat_passes = 1
+        elif not (0 <= self.mid_repeat_start < self.mid_repeat_end <= self.num_layers):
+            raise ValueError(
+                "mid_repeat_start/mid_repeat_end must define a non-empty half-open range inside "
+                f"[0, {self.num_layers}], got [{self.mid_repeat_start}, {self.mid_repeat_end})"
+            )
         self.blocks = nn.ModuleList(
             [
                 Block(
@@ -697,6 +724,27 @@ class GPT(nn.Module):
             if isinstance(module, nn.Linear) and getattr(module, "_zero_init", False):
                 nn.init.zeros_(module.weight)
 
+    def _in_mid_repeat_range(self, layer_idx: int) -> bool:
+        return self.mid_repeat_start <= layer_idx < self.mid_repeat_end
+
+    def _run_block(self, layer_idx: int, x: Tensor, x0: Tensor) -> Tensor:
+        return self.blocks[layer_idx](x, x0)
+
+    def _repeat_layer_if_needed(self, layer_idx: int, x: Tensor, x0: Tensor) -> Tensor:
+        if self.mid_repeat_mode != "layer" or not self._in_mid_repeat_range(layer_idx):
+            return x
+        for _ in range(self.mid_repeat_passes - 1):
+            x = self._run_block(layer_idx, x, x0)
+        return x
+
+    def _repeat_slice_if_needed(self, layer_idx: int, x: Tensor, x0: Tensor) -> Tensor:
+        if self.mid_repeat_mode != "slice" or layer_idx != self.mid_repeat_end - 1:
+            return x
+        for _ in range(self.mid_repeat_passes - 1):
+            for repeat_idx in range(self.mid_repeat_start, self.mid_repeat_end):
+                x = self._run_block(repeat_idx, x, x0)
+        return x
+
     def forward(self, input_ids: Tensor, target_ids: Tensor) -> Tensor:
         x = self.tok_emb(input_ids)
         x = F.rms_norm(x, (x.size(-1),))
@@ -705,12 +753,17 @@ class GPT(nn.Module):
 
         # First half stores skips; second half reuses them in reverse order.
         for i in range(self.num_encoder_layers):
-            x = self.blocks[i](x, x0)
+            x = self._run_block(i, x, x0)
+            x = self._repeat_layer_if_needed(i, x, x0)
             skips.append(x)
+            x = self._repeat_slice_if_needed(i, x, x0)
         for i in range(self.num_decoder_layers):
             if skips:
                 x = x + self.skip_weights[i].to(dtype=x.dtype)[None, None, :] * skips.pop()
-            x = self.blocks[self.num_encoder_layers + i](x, x0)
+            layer_idx = self.num_encoder_layers + i
+            x = self._run_block(layer_idx, x, x0)
+            x = self._repeat_layer_if_needed(layer_idx, x, x0)
+            x = self._repeat_slice_if_needed(layer_idx, x, x0)
 
         x = self.final_norm(x).reshape(-1, x.size(-1))
         targets = target_ids.reshape(-1)
@@ -835,6 +888,10 @@ def main() -> None:
         logit_softcap=args.logit_softcap,
         rope_base=args.rope_base,
         qk_gain_init=args.qk_gain_init,
+        mid_repeat_mode=args.mid_repeat_mode,
+        mid_repeat_start=args.mid_repeat_start,
+        mid_repeat_end=args.mid_repeat_end,
+        mid_repeat_passes=args.mid_repeat_passes,
     ).to(device).bfloat16()
     for module in base_model.modules():
         if isinstance(module, CastedLinear):
@@ -906,6 +963,10 @@ def main() -> None:
         f"train_batch_tokens:{args.train_batch_tokens} train_seq_len:{args.train_seq_len} "
         f"iterations:{args.iterations} warmup_steps:{args.warmup_steps} "
         f"max_wallclock_seconds:{args.max_wallclock_seconds:.3f}"
+    )
+    log0(
+        f"mid_repeat:mode:{args.mid_repeat_mode} start:{args.mid_repeat_start} "
+        f"end:{args.mid_repeat_end} passes:{args.mid_repeat_passes}"
     )
     log0(f"seed:{args.seed}")
 
